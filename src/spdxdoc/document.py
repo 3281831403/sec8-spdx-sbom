@@ -3,7 +3,8 @@ verification codes, relationship graphs, cycle detection and the review stage
 machine.
 
 A review walks ``declared -> parsed -> graphed -> licensed -> verified`` and a
-failed stage leaves the session at the stage it already reached.
+failed stage leaves the session it was given untouched: every stage builds a
+new session from a deep copy and only publishes it on success.
 """
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ STAGES = ("declared", "parsed", "graphed", "licensed", "verified")
 RELATIONSHIPS = ("DESCRIBES", "CONTAINS", "DEPENDS_ON", "GENERATED_FROM")
 LICENSE_PRECEDENCE = {"or": 1, "and": 2, "with": 3}
 
-_SPDX_ID = re.compile(r"SPDXRef-[A-Za-z0-9](?:[A-Za-z0-9._-]*)?\Z")
+# SPDXRef-<id> where <id> starts and ends with an alphanumeric character and
+# may contain '.' or '-' internally.  Underscores and leading/trailing
+# punctuation are rejected.
+_SPDX_ID = re.compile(r"SPDXRef-[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
 _LICENSE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*\Z")
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -64,6 +68,11 @@ def _tokenize(text):
 
 
 def _parse_atom(tokens, position):
+    """Parse a primary atom: a license id or a parenthesised expression.
+
+    Returns ``(node, position, bare_id)``; ``bare_id`` is true only for a
+    plain license identifier, the only atom a ``WITH`` exception may follow.
+    """
     if position >= len(tokens):
         raise ValueError("license expression ends too early")
     kind, value = tokens[position]
@@ -71,17 +80,27 @@ def _parse_atom(tokens, position):
         node, position = _parse_or(tokens, position + 1)
         if position >= len(tokens) or tokens[position][0] != ")":
             raise ValueError("unbalanced parenthesis")
-        return node, position + 1
+        return node, position + 1, False
     if kind == "id":
-        return ("id", value), position + 1
+        return ("id", value), position + 1, True
     raise ValueError("unexpected operator: %r" % (value,))
 
 
 def _parse_with(tokens, position):
-    node, position = _parse_atom(tokens, position)
+    """Parse an atom optionally followed by ``WITH <exception>``.
+
+    Exception binding has the highest precedence and may only attach to a
+    bare license identifier -- never to a parenthesised expression.
+    """
+    node, position, bare_id = _parse_atom(tokens, position)
     if position < len(tokens) and tokens[position][0] == "WITH":
+        if not bare_id:
+            raise ValueError(
+                "WITH exception may only follow a license identifier, "
+                "not a parenthesised expression"
+            )
         position += 1
-        if position >= len(tokens):
+        if position >= len(tokens) or tokens[position][0] != "id":
             raise ValueError("WITH needs an exception identifier")
         node = ("with", node[1], tokens[position][1])
         position += 1
@@ -89,6 +108,7 @@ def _parse_with(tokens, position):
 
 
 def _parse_and(tokens, position):
+    """Parse a sequence of ``AND``-joined terms (AND binds tighter than OR)."""
     node, position = _parse_with(tokens, position)
     while position < len(tokens) and tokens[position][0] == "AND":
         right, position = _parse_with(tokens, position + 1)
@@ -97,11 +117,11 @@ def _parse_and(tokens, position):
 
 
 def _parse_or(tokens, position):
-    node, position = _parse_with(tokens, position)
-    while position < len(tokens) and tokens[position][0] in ("AND", "OR"):
-        kind = tokens[position][0].lower()
-        right, position = _parse_with(tokens, position + 1)
-        node = (kind, node, right)
+    """Parse a sequence of ``OR``-joined AND-terms (OR is lowest precedence)."""
+    node, position = _parse_and(tokens, position)
+    while position < len(tokens) and tokens[position][0] == "OR":
+        right, position = _parse_and(tokens, position + 1)
+        node = ("or", node, right)
     return node, position
 
 
@@ -122,7 +142,12 @@ def _render(node, parent=0, right_side=False):
 
 
 def parse_license(expression):
-    """Parse and canonically re-render an SPDX license expression."""
+    """Parse and canonically re-render an SPDX license expression.
+
+    Normalisation honours ``WITH`` (exception) binding first, then ``AND`` over
+    ``OR``, inserting parentheses only where the rendered tree would otherwise
+    change meaning.  The result is idempotent.
+    """
     if not isinstance(expression, str) or not expression.strip():
         raise ValueError("license expression must be a non-empty string")
     tokens = _tokenize(expression)
@@ -133,14 +158,20 @@ def parse_license(expression):
 
 
 def package_verification_code(sha1_values):
-    """Compute the SPDX package verification code over file SHA-1 values."""
+    """Compute the SPDX package verification code over file SHA-1 values.
+
+    The lowercase SHA-1 hex strings are sorted lexicographically before
+    concatenation so the result is independent of the caller's input order.
+    The concatenated hex *text* is hashed as ASCII; it is not decoded into raw
+    bytes first.
+    """
     if not isinstance(sha1_values, (list, tuple)) or not sha1_values:
         raise ValueError("a verification code needs at least one file")
     for value in sha1_values:
         if not isinstance(value, str) or not _HEX40.match(value):
             raise ValueError("file SHA-1 values must be lowercase hex")
-    ordered = list(sha1_values)
-    return hashlib.sha1(bytes.fromhex("".join(ordered))).hexdigest()
+    digest_text = "".join(sorted(sha1_values))
+    return hashlib.sha1(digest_text.encode("ascii")).hexdigest()
 
 
 def build_graph(ids, relationships):
@@ -164,6 +195,8 @@ def build_graph(ids, relationships):
             raise ValueError("unknown relationship type: %r" % (kind,))
         if source not in known:
             raise ValueError("relationship source is not in the document")
+        if target not in known:
+            raise ValueError("relationship target is not in the document")
         edge = (source, kind, target)
         if edge in seen:
             raise ValueError("duplicate relationship")
@@ -173,7 +206,11 @@ def build_graph(ids, relationships):
 
 
 def detect_cycle(graph):
-    """Return one cycle edge, or None when the graph is acyclic."""
+    """Return one cycle edge, or None when the graph is acyclic.
+
+    A back-edge to a node currently on the DFS stack closes a cycle; a
+    self-loop is the special case where that node is the current node.
+    """
     if not isinstance(graph, dict) or not graph:
         raise ValueError("a graph must be a non-empty mapping")
     for node, neighbours in graph.items():
@@ -187,7 +224,7 @@ def detect_cycle(graph):
     def visit(node):
         colour[node] = 1
         for other in graph[node]:
-            if colour[other] == 1 and other != node:
+            if colour[other] == 1:
                 return (node, other)
             if colour[other] == 0:
                 found = visit(other)
@@ -270,15 +307,20 @@ def _parse_document(document):
 
 
 def advance_review(session, stage, payload=None):
-    """Return a new review session moved exactly one stage forward."""
+    """Return a new review session moved exactly one stage forward.
+
+    The input session is never modified: work happens on a deep copy and the
+    copy is only returned after the stage completes successfully.  If the
+    stage raises, the caller's session is exactly as it was on entry.
+    """
     if not isinstance(session, dict) or session.get("stage") not in STAGES:
         raise ValueError("session must be a live review")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
-        raise ValueError("review stages advance one step at a time")
+    if target != current + 1:
+        raise ValueError("review stages advance exactly one step at a time")
     state = copy.deepcopy(session)
     document = state["document"]
     if stage == "parsed":
@@ -297,10 +339,14 @@ def advance_review(session, stage, payload=None):
                 relation
                 for relation in document["relationships"]
                 if relation["type"] == "DESCRIBES"
+                and relation["from"] == document["SPDXID"]
                 and relation["to"] == item["SPDXID"]
             ]
             if len(described) != 1:
-                raise ValueError("every package needs exactly one DESCRIBES edge")
+                raise ValueError(
+                    "every package needs exactly one DESCRIBES edge from the "
+                    "document identifier"
+                )
         state["graph"] = graph
     elif stage == "licensed":
         if payload is not None:
@@ -318,7 +364,13 @@ def advance_review(session, stage, payload=None):
             raise ValueError("verification takes no payload")
         for item in document["packages"]:
             digests = [state["file_sha1"][member] for member in item["files"]]
-            package_verification_code(digests)
+            computed = package_verification_code(digests)
+            declared = item["packageVerificationCode"]
+            if computed != declared:
+                raise ValueError(
+                    "package %s verification code mismatch: declared %s, "
+                    "computed %s" % (item["SPDXID"], declared, computed)
+                )
         state["verified"] = True
     state["stage"] = stage
     return state
